@@ -5,6 +5,7 @@ import (
 	"io"
 	"reflect"
 	"sort"
+	"strings"
 )
 
 const maxExecDepth = 10000
@@ -48,13 +49,14 @@ var errBreak = fmt.Errorf("break")
 var errContinue = fmt.Errorf("continue")
 
 type execContext struct {
-	out     io.Writer
-	funcs   map[string]reflect.Value
-	root    reflect.Value
-	vars    *frame
-	tplName string
-	depth   int
-	tmpl    *Template
+	out         io.Writer
+	funcs       map[string]reflect.Value
+	root        reflect.Value
+	vars        *frame
+	tplName     string
+	depth       int
+	tmpl        *Template
+	escapeQuote bool // doubles every ' in substituted string values when true
 }
 
 func (e *execContext) errf(pos Pos, format string, args ...any) error {
@@ -294,13 +296,14 @@ func (e *execContext) runTemplate(n nodeTemplate, dot reflect.Value) error {
 		ndot = v
 	}
 	sub := &execContext{
-		out:     e.out,
-		funcs:   e.funcs,
-		root:    e.root,
-		vars:    newFrame(nil),
-		tplName: target.name,
-		depth:   e.depth + 1,
-		tmpl:    e.tmpl,
+		out:         e.out,
+		funcs:       e.funcs,
+		root:        e.root,
+		vars:        newFrame(nil),
+		tplName:     target.name,
+		depth:       e.depth + 1,
+		tmpl:        e.tmpl,
+		escapeQuote: e.escapeQuote,
 	}
 	if err := sub.run(target.nodes, ndot); err != nil {
 		if err == errBreak || err == errContinue {
@@ -571,6 +574,12 @@ func (e *execContext) writeValue(v reflect.Value) error {
 	v = unwrapInterface(v)
 	if !v.IsValid() {
 		_, err := io.WriteString(e.out, "<no value>")
+		return err
+	}
+	// When the quote switch is on, double every single quote found in the
+	// substituted string so the value stays valid inside a SQL literal.
+	if e.escapeQuote && v.Kind() == reflect.String {
+		_, err := io.WriteString(e.out, strings.ReplaceAll(v.String(), "'", "''"))
 		return err
 	}
 	_, err := fmt.Fprint(e.out, valueToAny(v))

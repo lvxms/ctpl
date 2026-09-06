@@ -34,6 +34,47 @@ func execErr(t *testing.T, src string, data any, funcs ...FuncMap) error {
 	return tm.Execute(&bytes.Buffer{}, data)
 }
 
+func TestEscapeQuoteSwitch(t *testing.T) {
+	src := `SELECT 'fixed' FROM t WHERE name = '{{ .Name }}'`
+	data := struct{ Name string }{"It's O'Brien"}
+	tm := New("q")
+	if _, err := tm.Parse(src); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default (switch off): values are replaced verbatim.
+	var b bytes.Buffer
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "SELECT 'fixed' FROM t WHERE name = 'It's O'Brien'"; b.String() != want {
+		t.Errorf("off => %q, want %q", b.String(), want)
+	}
+
+	// Switch on: every ' inside substituted strings becomes ''.
+	b.Reset()
+	tm.SetEscapeQuote(true)
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "SELECT 'fixed' FROM t WHERE name = 'It''s O''Brien'"; b.String() != want {
+		t.Errorf("on => %q, want %q", b.String(), want)
+	}
+	if !tm.EscapeQuote() {
+		t.Error("EscapeQuote() should report true after SetEscapeQuote(true)")
+	}
+
+	// Switch back off: verbatim again.
+	b.Reset()
+	tm.SetEscapeQuote(false)
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "SELECT 'fixed' FROM t WHERE name = 'It's O'Brien'"; b.String() != want {
+		t.Errorf("off again => %q, want %q", b.String(), want)
+	}
+}
+
 func TestNestedCallsAndOperators(t *testing.T) {
 	cases := []struct{ src, want string }{
 		{`{{ printf("%d", add(1, mul(2, 3))) }}`, "7"},

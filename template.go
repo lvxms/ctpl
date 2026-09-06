@@ -16,6 +16,12 @@ type Template struct {
 	assoc map[string]*Template // shared by all associated templates
 	owner *Template            // the root template of the association group
 	funcs map[string]reflect.Value
+
+	// escapeQuote is a template switch: when true, any substituted string
+	// value written to the output has every single quote (') doubled (''),
+	// e.g. for building SQL literals. When false (default) values are
+	// written verbatim.
+	escapeQuote bool
 }
 
 // New creates a new root template with the given name.
@@ -63,6 +69,21 @@ func (t *Template) Funcs(funcMap FuncMap) *Template {
 		root.funcs[name] = rv
 	}
 	return t
+}
+
+// SetEscapeQuote toggles the single-quote doubling switch on the whole
+// association group (root template). When on is true, every substituted
+// string value written while executing contains each single quote replaced
+// by two single quotes (''), which is useful when embedding values into
+// SQL literals. When on is false, values are replaced verbatim.
+func (t *Template) SetEscapeQuote(on bool) *Template {
+	t.ownerOf().escapeQuote = on
+	return t
+}
+
+// EscapeQuote reports whether the single-quote doubling switch is enabled.
+func (t *Template) EscapeQuote() bool {
+	return t.ownerOf().escapeQuote
 }
 
 // funcNames returns the names of functions available at parse time (built-ins
@@ -140,12 +161,13 @@ func (t *Template) ExecuteTemplate(w io.Writer, name string, data any) error {
 func (t *Template) executeInto(w io.Writer, target *Template, data any) error {
 	owner := t.ownerOf()
 	e := &execContext{
-		out:     w,
-		funcs:   owner.mergedFuncs(),
-		root:    reflect.ValueOf(data),
-		vars:    newFrame(nil),
-		tplName: target.name,
-		tmpl:    owner,
+		out:         w,
+		funcs:       owner.mergedFuncs(),
+		root:        reflect.ValueOf(data),
+		vars:        newFrame(nil),
+		tplName:     target.name,
+		tmpl:        owner,
+		escapeQuote: owner.escapeQuote,
 	}
 	return e.run(target.nodes, reflect.ValueOf(data))
 }
