@@ -381,22 +381,21 @@ func TestFuncEnvParam(t *testing.T) {
 	}
 
 	// Method calls on data values never inject, even when the receiver type
-	// is Env, so the receiver is still passed as the first argument.
+	// is exactly Env, so the receiver is still passed as the first argument.
 	tm = New("fenv6")
 	tm.SetEnv(map[string]any{"X": "ignored"})
 	if _, err := tm.Parse(`{{ .Get("X") }}`); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if got := exec(t, tm, envHolder{Env{"X": "receiver"}}); got != "receiver" {
+	if got := exec(t, tm, Env{"X": "receiver"}); got != "receiver" {
 		t.Errorf("method receiver => %q", got)
 	}
 }
 
-// envHolder embeds Env so tests can exercise method calls whose receiver
-// type is exactly Env.
-type envHolder struct{ Env }
-
-func (h envHolder) Get(k string) string { return h.Env[k].(string) }
+// Get is declared in the test file purely so TestFuncEnvParam can verify that
+// method calls whose receiver type is exactly Env are not treated as the
+// injected environment parameter.
+func (e Env) Get(k string) string { return e[k].(string) }
 
 func TestNestedCallsAndOperators(t *testing.T) {
 	cases := []struct{ src, want string }{
