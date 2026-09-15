@@ -2,21 +2,24 @@ package ctpl
 
 import (
 	"fmt"
+	"strings"
 )
 
 // parser converts the lexer's segment stream into a statement list plus any
 // named template definitions found via define/block.
 type parser struct {
-	name       string
-	funcs      map[string]bool // registered function names (for validation)
-	segs       []segment
-	i          int
-	defs       map[string]*templateDef
-	breakDepth int // >0 while parsing inside a for body
+	name            string
+	funcs           map[string]bool // registered function names (for validation)
+	segs            []segment
+	i               int
+	defs            map[string]*templateDef
+	breakDepth      int  // >0 while parsing inside a for body
+	leftLen         int  // length of the action left delimiter (for column offsets)
+	caseInsensitive bool // when true, function names match case-insensitively
 }
 
-func parseText(name string, segs []segment, funcs map[string]bool) ([]node, map[string]*templateDef, error) {
-	p := &parser{name: name, funcs: funcs, segs: segs, defs: map[string]*templateDef{}}
+func parseText(name string, segs []segment, funcs map[string]bool, leftDelim string, caseInsensitive bool) ([]node, map[string]*templateDef, error) {
+	p := &parser{name: name, funcs: funcs, segs: segs, defs: map[string]*templateDef{}, leftLen: len(leftDelim), caseInsensitive: caseInsensitive}
 	body, stop, err := p.parseBlock(nil)
 	if err != nil {
 		return nil, nil, err
@@ -25,6 +28,19 @@ func parseText(name string, segs []segment, funcs map[string]bool) ([]node, map[
 		return nil, nil, p.errorf(segs[p.i-1].line, segs[p.i-1].col, "unexpected %s", stop)
 	}
 	return body, p.defs, nil
+}
+
+// isBuiltinPseudo reports whether name is a pseudo-function that the engine
+// always recognises at parse time, regardless of whether it was registered
+// via Funcs or auto-added to the function-name map. This lets templates
+// reference built-in pseudo-functions like env("KEY") even when the
+// template's function table has not been augmented for them.
+func isBuiltinPseudo(name string) bool {
+	switch name {
+	case "env":
+		return true
+	}
+	return false
 }
 
 func (p *parser) errorf(line, col int, format string, args ...any) error {
@@ -51,7 +67,7 @@ func (p *parser) parseBlock(stops map[string]bool) ([]node, string, error) {
 			p.i++
 			continue
 		}
-		toks, err := lexSub(s.text, Pos{s.line, s.col + 2})
+		toks, err := lexSub(s.text, Pos{s.line, s.col + p.leftLen})
 		if err != nil {
 			return nil, "", p.errorf(s.line, s.col, "%v", err)
 		}
@@ -273,7 +289,7 @@ func (p *parser) fillCtl(n ctlBody) error {
 		// consume {{else ...}}
 		s := p.segs[p.i]
 		p.i++
-		toks, err := lexSub(s.text, Pos{s.line, s.col + 2})
+		toks, err := lexSub(s.text, Pos{s.line, s.col + p.leftLen})
 		if err != nil {
 			return p.errorf(s.line, s.col, "%v", err)
 		}
@@ -675,7 +691,9 @@ func (p *parser) primary(toks []token, i int) (expr, int, error) {
 		}
 		// function call name(...)
 		if i+1 < len(toks) && toks[i+1].kind == tkOp && toks[i+1].text == "(" {
-			if p.funcs != nil && !p.funcs[t.text] {
+			if p.funcs != nil && !p.funcs[t.text] &&
+				!(p.caseInsensitive && p.funcs[strings.ToLower(t.text)]) &&
+				!isBuiltinPseudo(t.text) {
 				return nil, 0, p.errorf(t.line, t.col, "function %q not defined", t.text)
 			}
 			args, i2, err := p.parseArgs(toks, i+2)

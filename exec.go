@@ -57,6 +57,14 @@ type execContext struct {
 	depth       int
 	tmpl        *Template
 	escapeQuote bool // doubles every ' in substituted string values when true
+
+	// caseInsensitive mirrors the template group's case-insensitive function
+	// lookup flag; when true, fnCallExpr lookup folds names to lower-case.
+	caseInsensitive bool
+
+	// env is the shared environment map; when non-nil, the pseudo-function
+	// env("KEY") reads from it.
+	env map[string]any
 }
 
 func (e *execContext) errf(pos Pos, format string, args ...any) error {
@@ -296,14 +304,16 @@ func (e *execContext) runTemplate(n nodeTemplate, dot reflect.Value) error {
 		ndot = v
 	}
 	sub := &execContext{
-		out:         e.out,
-		funcs:       e.funcs,
-		root:        e.root,
-		vars:        newFrame(nil),
-		tplName:     target.name,
-		depth:       e.depth + 1,
-		tmpl:        e.tmpl,
-		escapeQuote: e.escapeQuote,
+		out:             e.out,
+		funcs:           e.funcs,
+		root:            e.root,
+		vars:            newFrame(nil),
+		tplName:         target.name,
+		depth:           e.depth + 1,
+		tmpl:            e.tmpl,
+		escapeQuote:     e.escapeQuote,
+		caseInsensitive: e.caseInsensitive,
+		env:             e.env,
 	}
 	if err := sub.run(target.nodes, ndot); err != nil {
 		if err == errBreak || err == errContinue {
@@ -333,15 +343,27 @@ func (e *execContext) eval(x expr, dot reflect.Value) (reflect.Value, error) {
 		}
 		return reflect.Value{}, fmt.Errorf("undefined variable %s", x.name)
 	case fnCallExpr:
-		fn, ok := e.funcs[x.name]
+		key := x.name
+		if e.caseInsensitive {
+			key = strings.ToLower(key)
+		}
+		fn, ok := e.funcs[key]
 		if !ok {
+			// Pseudo-function env("KEY"): a user-registered function with
+			// the same name takes precedence (it lives in e.funcs and is
+			// resolved by the lookup above). When none is registered we
+			// route to evalEnv, which surfaces a runtime error if no env
+			// map was configured on the template association group.
+			if key == "env" {
+				return e.evalEnv(x.args, dot)
+			}
 			return reflect.Value{}, fmt.Errorf("function %q not defined", x.name)
 		}
 		args, err := e.evalArgs(x.args, dot)
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		return callFunction(e, x.name, fn, args)
+		return callFunction(e, x.name, fn, args, true)
 	case chainExpr:
 		return e.evalChain(x, dot)
 	case unaryExpr:
@@ -387,6 +409,36 @@ func (e *execContext) evalArgs(args []expr, dot reflect.Value) ([]reflect.Value,
 	return out, nil
 }
 
+// evalEnv implements the pseudo-function env("KEY") that reads a value from
+// the shared environment map configured on the template association group.
+// The argument must evaluate to a string-like value. When the key is absent
+// (or its value is nil) the call returns a typed nil, which renders as
+// "<no value>" rather than producing an Invalid reflect.Value that would
+// break downstream operations.
+func (e *execContext) evalEnv(args []expr, dot reflect.Value) (reflect.Value, error) {
+	if e.env == nil {
+		return reflect.Value{}, fmt.Errorf("env: no environment configured")
+	}
+	rargs, err := e.evalArgs(args, dot)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	if len(rargs) != 1 {
+		return reflect.Value{}, fmt.Errorf("env: expects 1 argument, got %d", len(rargs))
+	}
+	cv, err := convertTo(reflect.TypeOf(""), rargs[0])
+	if err != nil {
+		return reflect.Value{}, fmt.Errorf("env: %v", err)
+	}
+	name := cv.String()
+	v, ok := e.env[name]
+	if !ok || v == nil {
+		var z any
+		return reflect.ValueOf(&z).Elem(), nil
+	}
+	return reflect.ValueOf(v), nil
+}
+
 func (e *execContext) evalChain(x chainExpr, dot reflect.Value) (reflect.Value, error) {
 	cur, err := e.eval(x.base, dot)
 	if err != nil {
@@ -428,7 +480,7 @@ func (e *execContext) evalChain(x chainExpr, dot reflect.Value) (reflect.Value, 
 			if name == "" {
 				name = "<call>"
 			}
-			cur, err = callFunction(e, name, callee, args)
+			cur, err = callFunction(e, name, callee, args, false)
 			if err != nil {
 				return reflect.Value{}, e.ctxError(op.pos, "%v", err)
 			}

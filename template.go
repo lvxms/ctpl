@@ -4,6 +4,13 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
+)
+
+// Default action delimiters, used unless Template.Delims overrides them.
+const (
+	defaultLeftDelim  = "{{"
+	defaultRightDelim = "}}"
 )
 
 // Template is a parsed text template. It is created with New and parsed with
@@ -22,6 +29,20 @@ type Template struct {
 	// e.g. for building SQL literals. When false (default) values are
 	// written verbatim.
 	escapeQuote bool
+
+	// leftDelim/rightDelim hold the action delimiters configured by Delims.
+	// An empty value means the corresponding default is used.
+	leftDelim  string
+	rightDelim string
+
+	// caseInsensitiveFuncs, when true, makes function-name lookup ignore case
+	// (built-ins and user-registered functions alike). Variable names and
+	// keyword actions are unaffected. The default is false.
+	caseInsensitiveFuncs bool
+
+	// env is the shared environment exposed to templates. When non-nil, the
+	// pseudo-function env("KEY") reads a value from it (see execContext).
+	env map[string]any
 }
 
 // New creates a new root template with the given name.
@@ -86,27 +107,109 @@ func (t *Template) EscapeQuote() bool {
 	return t.ownerOf().escapeQuote
 }
 
+// SetCaseInsensitiveFuncs toggles case-insensitive function-name lookup for
+// the whole association group. When on is true, identifiers in function-call
+// positions (e.g. {{ MyFunc(.x) }}) are matched against the function table in
+// a case-insensitive manner, covering both built-ins and user functions.
+// Variable names ($x) and keyword actions (if/else/end/...) are NOT affected
+// regardless of this setting. The default is false (case-sensitive).
+func (t *Template) SetCaseInsensitiveFuncs(on bool) *Template {
+	t.ownerOf().caseInsensitiveFuncs = on
+	return t
+}
+
+// CaseInsensitiveFuncs reports whether function-name lookup is case-insensitive.
+func (t *Template) CaseInsensitiveFuncs() bool {
+	return t.ownerOf().caseInsensitiveFuncs
+}
+
+// SetEnv installs (or replaces) the environment map shared by every template
+// in the association group. When env is non-nil, the special pseudo-function
+// env("KEY") can be used inside templates — either directly in expressions,
+// assigned to a custom variable, or passed to user-defined functions — to
+// read values from this map. Pass nil to clear it. The default is nil.
+func (t *Template) SetEnv(env map[string]any) *Template {
+	t.ownerOf().env = env
+	return t
+}
+
+// Env returns the environment map configured for the association group, or
+// nil if none was set.
+func (t *Template) Env() map[string]any {
+	return t.ownerOf().env
+}
+
+// Delims sets the action delimiters to the specified strings, to be used in
+// subsequent calls to Parse. Each delimiter must be non-empty; an empty
+// argument restores the default. The default delimiters are "{{" and "}}",
+// so call Delims("{", "}") to switch the whole association group to single
+// curly braces. As with text/template, Delims must be called before the
+// template text is parsed.
+func (t *Template) Delims(left, right string) *Template {
+	root := t.ownerOf()
+	root.leftDelim, root.rightDelim = left, right
+	return t
+}
+
+// delims returns the effective action delimiters of the association group.
+func (t *Template) delims() (left, right string) {
+	root := t.ownerOf()
+	left, right = root.leftDelim, root.rightDelim
+	if left == "" {
+		left = defaultLeftDelim
+	}
+	if right == "" {
+		right = defaultRightDelim
+	}
+	return left, right
+}
+
 // funcNames returns the names of functions available at parse time (built-ins
-// plus user-registered).
+// plus user-registered). When CaseInsensitiveFuncs is enabled, every name
+// is folded to lower-case so the parser accepts any casing at the call site.
+// The pseudo-function env is always recognised as a valid call site; if no
+// environment map is configured the call is rejected at execution time.
 func (t *Template) funcNames() map[string]bool {
-	names := make(map[string]bool, len(builtins)+len(t.ownerOf().funcs))
-	for n := range builtins {
+	root := t.ownerOf()
+	ci := root.caseInsensitiveFuncs
+	cap := len(builtins) + len(root.funcs) + 1
+	names := make(map[string]bool, cap)
+	add := func(n string) {
+		if ci {
+			n = strings.ToLower(n)
+		}
 		names[n] = true
 	}
-	for n := range t.ownerOf().funcs {
-		names[n] = true
+	for n := range builtins {
+		add(n)
+	}
+	add("env")
+	for n := range root.funcs {
+		add(n)
 	}
 	return names
 }
 
-// mergedFuncs returns built-in and user functions for execution.
+// mergedFuncs returns built-in and user functions for execution. When
+// CaseInsensitiveFuncs is enabled, all keys are folded to lower-case so
+// the execContext lookup applies the same folding.
 func (t *Template) mergedFuncs() map[string]reflect.Value {
-	m := make(map[string]reflect.Value, len(builtins)+len(t.ownerOf().funcs))
+	root := t.ownerOf()
+	ci := root.caseInsensitiveFuncs
+	m := make(map[string]reflect.Value, len(builtins)+len(root.funcs))
 	for n, f := range builtins {
-		m[n] = f
+		k := n
+		if ci {
+			k = strings.ToLower(k)
+		}
+		m[k] = f
 	}
-	for n, f := range t.ownerOf().funcs {
-		m[n] = f
+	for n, f := range root.funcs {
+		k := n
+		if ci {
+			k = strings.ToLower(k)
+		}
+		m[k] = f
 	}
 	return m
 }
@@ -114,11 +217,12 @@ func (t *Template) mergedFuncs() map[string]reflect.Value {
 // Parse parses the template definition string. Repeated Parse calls append to
 // the receiver's body.
 func (t *Template) Parse(text string) (*Template, error) {
-	segs, err := lexMain(text)
+	left, right := t.delims()
+	segs, err := lexMain(text, left, right)
 	if err != nil {
 		return nil, fmt.Errorf("template: %s: %v", t.name, err)
 	}
-	body, defs, err := parseText(t.name, segs, t.funcNames())
+	body, defs, err := parseText(t.name, segs, t.funcNames(), left, t.ownerOf().caseInsensitiveFuncs)
 	if err != nil {
 		return nil, err
 	}
@@ -161,13 +265,15 @@ func (t *Template) ExecuteTemplate(w io.Writer, name string, data any) error {
 func (t *Template) executeInto(w io.Writer, target *Template, data any) error {
 	owner := t.ownerOf()
 	e := &execContext{
-		out:         w,
-		funcs:       owner.mergedFuncs(),
-		root:        reflect.ValueOf(data),
-		vars:        newFrame(nil),
-		tplName:     target.name,
-		tmpl:        owner,
-		escapeQuote: owner.escapeQuote,
+		out:             w,
+		funcs:           owner.mergedFuncs(),
+		root:            reflect.ValueOf(data),
+		vars:            newFrame(nil),
+		tplName:         target.name,
+		tmpl:            owner,
+		escapeQuote:     owner.escapeQuote,
+		caseInsensitive: owner.caseInsensitiveFuncs,
+		env:             owner.env,
 	}
 	return e.run(target.nodes, reflect.ValueOf(data))
 }

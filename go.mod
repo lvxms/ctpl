@@ -1,3 +1,3 @@
-module ctpl
+module github.com/lvxms/ctpl
 
-go 1.21
+go 1.25.0

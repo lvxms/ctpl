@@ -75,6 +75,329 @@ func TestEscapeQuoteSwitch(t *testing.T) {
 	}
 }
 
+func TestDelims(t *testing.T) {
+	exec := func(t *testing.T, tm *Template, data any) string {
+		t.Helper()
+		var b bytes.Buffer
+		if err := tm.Execute(&b, data); err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		return b.String()
+	}
+	parse := func(t *testing.T, tm *Template, src string) {
+		t.Helper()
+		if _, err := tm.Parse(src); err != nil {
+			t.Fatalf("parse %q: %v", src, err)
+		}
+	}
+
+	// Default delimiters {{ }} remain unchanged.
+	tm := New("double")
+	parse(t, tm, `Hello, {{ .Name }}! Sum={{ add(1, 2) }}`)
+	if got := exec(t, tm, map[string]string{"Name": "world"}); got != "Hello, world! Sum=3" {
+		t.Errorf("default delims => %q", got)
+	}
+
+	// Switch to single curly braces { }.
+	tm2 := New("single")
+	tm2.Delims("{", "}")
+	parse(t, tm2, `{ if .On }ON: { .Name }{ else }OFF{ end } {/* comment */}`)
+	if got := exec(t, tm2, map[string]any{"On": true, "Name": "go"}); got != "ON: go " {
+		t.Errorf("single braces on => %q", got)
+	}
+	if got := exec(t, tm2, map[string]any{"On": false, "Name": "go"}); got != "OFF " {
+		t.Errorf("single braces off => %q", got)
+	}
+
+	// { define }d{ end } associated templates share the delimiters of the root.
+	tm3 := New("grp")
+	tm3.Delims("{", "}")
+	parse(t, tm3, `{ define "d" }[ { . } ]{ end }{ template "d" . }`)
+	if got := exec(t, tm3, "x"); got != "[ x ]" {
+		t.Errorf("define with single braces => %q", got)
+	}
+
+	// Arbitrary custom delimiters (empty restores the default).
+	tm4 := New("custom")
+	tm4.Delims("<<", ">>")
+	parse(t, tm4, `a<< . >>b<< printf("%s!", upper("ok")) >>`)
+	if got := exec(t, tm4, "v"); got != "avbOK!" {
+		t.Errorf("custom delims => %q", got)
+	}
+	tm5 := New("reset")
+	tm5.Delims("{", "}").Delims("", "")
+	parse(t, tm5, `{{ . }}`)
+	if got := exec(t, tm5, "def"); got != "def" {
+		t.Errorf("reset delims => %q", got)
+	}
+}
+
+func TestCaseInsensitiveFuncs(t *testing.T) {
+	exec := func(t *testing.T, tm *Template, data any) string {
+		t.Helper()
+		var b bytes.Buffer
+		if err := tm.Execute(&b, data); err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		return b.String()
+	}
+
+	// Default (case-sensitive): built-in name in wrong case must error at
+	// parse time.
+	tm := New("cs")
+	if _, err := tm.Parse(`{{ ADD(1, 2) }}`); err == nil {
+		t.Fatalf("expected error for ADD when case-sensitive")
+	}
+
+	// Default for user functions: must error if not declared.
+	tm = New("cs_user")
+	if _, err := tm.Funcs(FuncMap{"MyFn": func(s string) string { return s + "!" }}).
+		Parse(`{{ myFn("hi") }}`); err == nil {
+		t.Fatalf("expected error for lower-case myFn when case-sensitive")
+	}
+
+	// Built-ins become case-insensitive.
+	tm = New("ci")
+	tm.SetCaseInsensitiveFuncs(true)
+	if _, err := tm.Parse(`{{ ADD(1, 2) }} | {{ Upper("hi") }} | {{ LEN("abc") }}`); err != nil {
+		t.Fatalf("parse ci builtins: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "3 | HI | 3" {
+		t.Errorf("ci builtins => %q", got)
+	}
+
+	// User functions case-insensitive lookup.
+	tm = New("ci_user")
+	tm.SetCaseInsensitiveFuncs(true)
+	if _, err := tm.Funcs(FuncMap{"MyFn": func(s string) string { return "<" + s + ">" }}).
+		Parse(`{{ myfn("hi") }} {{ MYFN("go") }}`); err != nil {
+		t.Fatalf("parse ci user fn: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "<hi> <go>" {
+		t.Errorf("ci user fn => %q", got)
+	}
+
+	// Case-insensitive must NOT affect variables or keywords.
+	tm = New("ci_var")
+	tm.SetCaseInsensitiveFuncs(true)
+	if _, err := tm.Parse(`{{ $x := 5 }}{{ . }} {{ $x }}`); err != nil {
+		t.Fatalf("parse ci vars: %v", err)
+	}
+	if got := exec(t, tm, "dot"); got != "dot 5" {
+		t.Errorf("ci vars => %q", got)
+	}
+
+	// Setting can be queried.
+	tm = New("ci_flag")
+	tm.SetCaseInsensitiveFuncs(true)
+	if !tm.CaseInsensitiveFuncs() {
+		t.Errorf("expected CaseInsensitiveFuncs to be true")
+	}
+}
+
+func TestEnv(t *testing.T) {
+	exec := func(t *testing.T, tm *Template, data any) string {
+		t.Helper()
+		var b bytes.Buffer
+		if err := tm.Execute(&b, data); err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		return b.String()
+	}
+
+	// Reading from env as a pseudo-function.
+	tm := New("env1")
+	tm.SetEnv(map[string]any{"Name": "world", "PI": 3.14, "Items": []string{"a", "b"}})
+	if _, err := tm.Parse(`Hello, {{ env("Name") }}! pi={{ env("PI") }} first={{ index(env("Items"), 0) }}`); err != nil {
+		t.Fatalf("parse env: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "Hello, world! pi=3.14 first=a" {
+		t.Errorf("env read => %q", got)
+	}
+
+	// Assigning env() value to a custom variable and using it.
+	tm = New("env2")
+	tm.SetEnv(map[string]any{"Greeting": "hi"})
+	if _, err := tm.Parse(`{{ $g := env("Greeting") }}{{ $g }} {{ upper($g) }}`); err != nil {
+		t.Fatalf("parse env assign: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "hi HI" {
+		t.Errorf("env assign => %q", got)
+	}
+
+	// env(...) passed as argument to a user function.
+	tm = New("env3")
+	tm.SetEnv(map[string]any{"Name": "go"})
+	if _, err := tm.Funcs(FuncMap{"greet": func(n string) string { return "Hello, " + n }}).
+		Parse(`{{ greet(env("Name")) }}`); err != nil {
+		t.Fatalf("parse env arg: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "Hello, go" {
+		t.Errorf("env arg => %q", got)
+	}
+
+	// Unknown env key renders as <no value>.
+	tm = New("env4")
+	tm.SetEnv(map[string]any{"X": 1})
+	if _, err := tm.Parse(`[{{ env("missing") }}]`); err != nil {
+		t.Fatalf("parse env missing: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "[<no value>]" {
+		t.Errorf("env missing => %q", got)
+	}
+
+	// env without configuration: parsing succeeds, executing surfaces the error.
+	tm = New("env5")
+	if _, err := tm.Parse(`{{ env("X") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	var b bytes.Buffer
+	if err := tm.Execute(&b, nil); err == nil {
+		t.Fatalf("expected runtime error: env without configuration")
+	}
+
+	// User can override env by registering their own function with that name.
+	tm = New("env6")
+	tm.SetEnv(map[string]any{"X": "env-value"})
+	if _, err := tm.Funcs(FuncMap{"env": func(k string) string { return "user:" + k }}).
+		Parse(`{{ env("X") }}`); err != nil {
+		t.Fatalf("parse user env: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "user:X" {
+		t.Errorf("user env override => %q", got)
+	}
+
+	// SetEnv(nil) clears the environment.
+	tm = New("env7")
+	tm.SetEnv(map[string]any{"X": 1})
+	if tm.Env() == nil {
+		t.Fatalf("expected env to be set")
+	}
+	tm.SetEnv(nil)
+	if tm.Env() != nil {
+		t.Errorf("expected env to be nil after SetEnv(nil)")
+	}
+	var bb bytes.Buffer
+	if err := Must(tm.Parse(`{{ env("X") }}`)).Execute(&bb, nil); err == nil {
+		t.Fatalf("expected runtime error after clearing env")
+	}
+
+	// Case-insensitive + env: user function lookup is also case-insensitive.
+	tm = New("env8")
+	tm.SetCaseInsensitiveFuncs(true)
+	tm.SetEnv(map[string]any{"Name": "world"})
+	if _, err := tm.Parse(`{{ ENV("Name") }}`); err != nil {
+		t.Fatalf("parse ci env: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "world" {
+		t.Errorf("ci env => %q", got)
+	}
+}
+
+func TestFuncEnvParam(t *testing.T) {
+	exec := func(t *testing.T, tm *Template, data any) string {
+		t.Helper()
+		var b bytes.Buffer
+		if err := tm.Execute(&b, data); err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		return b.String()
+	}
+
+	// A parameter of type Env is injected by the engine and does not consume
+	// a template argument, so the function body can read env directly.
+	tm := New("fenv1")
+	tm.SetEnv(map[string]any{"Prefix": "Hello, ", "Suffix": "!"})
+	tm.Funcs(FuncMap{
+		"greet": func(env Env, name string) string {
+			return env["Prefix"].(string) + name + env["Suffix"].(string)
+		},
+	})
+	if _, err := tm.Parse(`{{ greet("world") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "Hello, world!" {
+		t.Errorf("env param => %q", got)
+	}
+
+	// The Env parameter may appear in any fixed position.
+	tm = New("fenv2")
+	tm.SetEnv(map[string]any{"X": "9"})
+	tm.Funcs(FuncMap{
+		"wrap": func(before string, env Env, after string) string {
+			return before + env["X"].(string) + after
+		},
+	})
+	if _, err := tm.Parse(`{{ wrap("[", "]") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "[9]" {
+		t.Errorf("env param middle => %q", got)
+	}
+
+	// Variadic functions still work alongside an injected Env parameter.
+	tm = New("fenv3")
+	tm.SetEnv(map[string]any{"Sep": "-"})
+	tm.Funcs(FuncMap{
+		"joinEnv": func(env Env, parts ...string) string {
+			return strings.Join(parts, env["Sep"].(string))
+		},
+	})
+	if _, err := tm.Parse(`{{ joinEnv("a", "b", "c") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "a-b-c" {
+		t.Errorf("env param variadic => %q", got)
+	}
+
+	// Without a configured environment the injected map is empty (not nil
+	// pointer dereference), so lookups simply miss.
+	tm = New("fenv4")
+	tm.Funcs(FuncMap{
+		"has": func(env Env, k string) bool {
+			_, ok := env[k]
+			return ok
+		},
+	})
+	if _, err := tm.Parse(`{{ has("Nope") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, nil); got != "false" {
+		t.Errorf("empty env => %q", got)
+	}
+
+	// A parameter typed map[string]any is NOT injected: it is an ordinary
+	// argument and must be supplied from the template.
+	tm = New("fenv5")
+	tm.SetEnv(map[string]any{"X": "env"})
+	tm.Funcs(FuncMap{
+		"pick": func(m map[string]any, k string) string { return m[k].(string) },
+	})
+	if _, err := tm.Parse(`{{ pick(.m, "k") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, map[string]any{"m": map[string]any{"k": "arg"}}); got != "arg" {
+		t.Errorf("plain map arg => %q", got)
+	}
+
+	// Method calls on data values never inject, even when the receiver type
+	// is Env, so the receiver is still passed as the first argument.
+	tm = New("fenv6")
+	tm.SetEnv(map[string]any{"X": "ignored"})
+	if _, err := tm.Parse(`{{ .Get("X") }}`); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got := exec(t, tm, envHolder{Env{"X": "receiver"}}); got != "receiver" {
+		t.Errorf("method receiver => %q", got)
+	}
+}
+
+// envHolder embeds Env so tests can exercise method calls whose receiver
+// type is exactly Env.
+type envHolder struct{ Env }
+
+func (h envHolder) Get(k string) string { return h.Env[k].(string) }
+
 func TestNestedCallsAndOperators(t *testing.T) {
 	cases := []struct{ src, want string }{
 		{`{{ printf("%d", add(1, mul(2, 3))) }}`, "7"},

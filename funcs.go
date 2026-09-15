@@ -13,9 +13,32 @@ import (
 // mirrors the standard text/template FuncMap type.
 type FuncMap map[string]any
 
+// Env is the type of the template environment map (see Template.SetEnv). A
+// user function that declares a parameter of this exact type receives the
+// current environment automatically whenever it is invoked by name directly
+// from a template (e.g. {{ myfunc(...) }}). Such a parameter is filled by the
+// engine and does NOT consume an argument from the template call, so the
+// function body can read environment values directly:
+//
+//	tm.SetEnv(map[string]any{"Prefix": "Hello, "})
+//	tm.Funcs(FuncMap{"greet": func(env ctpl.Env, name string) string {
+//		return env["Prefix"].(string) + name
+//	}})
+//	// {{ greet("world") }} => "Hello, world"
+//
+// Only the distinct named type Env opts in to injection; a parameter typed
+// map[string]any is treated as an ordinary argument, so passing maps by value
+// keeps working as before. Injection applies to direct function calls only;
+// method calls on data values ({{ .Method(...) }}) never inject.
+type Env map[string]any
+
+var reflectTypeEnv = reflect.TypeOf(Env(nil))
+
 // callFunction invokes a reflect function with converted arguments and applies
-// the (value, error) convention.
-func callFunction(e *execContext, name string, fn reflect.Value, args []reflect.Value) (reflect.Value, error) {
+// the (value, error) convention. When injectEnv is true, any parameter whose
+// static type is exactly Env is filled from e's environment instead of
+// consuming a template argument.
+func callFunction(e *execContext, name string, fn reflect.Value, args []reflect.Value, injectEnv bool) (reflect.Value, error) {
 	ft := fn.Type()
 	if fn.Kind() != reflect.Func {
 		return reflect.Value{}, fmt.Errorf("value of type %s is not callable", ft)
@@ -26,27 +49,48 @@ func callFunction(e *execContext, name string, fn reflect.Value, args []reflect.
 	if variadic {
 		fixed = nIn - 1
 	}
-	if !variadic && len(args) != fixed {
-		return reflect.Value{}, fmt.Errorf("wrong number of arguments for %s: want %d got %d", name, fixed, len(args))
-	}
-	if variadic && len(args) < fixed {
-		return reflect.Value{}, fmt.Errorf("wrong number of arguments for %s: want at least %d got %d", name, fixed, len(args))
+
+	injected := make([]bool, fixed)
+	required := fixed
+	if injectEnv {
+		for i := 0; i < fixed; i++ {
+			if ft.In(i) == reflectTypeEnv {
+				injected[i] = true
+				required--
+			}
+		}
 	}
 
-	converted := make([]reflect.Value, len(args))
-	for i, a := range args {
-		var target reflect.Type
-		switch {
-		case variadic && i >= fixed:
-			target = ft.In(fixed).Elem()
-		default:
-			target = ft.In(i)
+	if !variadic && len(args) != required {
+		return reflect.Value{}, fmt.Errorf("wrong number of arguments for %s: want %d got %d", name, required, len(args))
+	}
+	if variadic && len(args) < required {
+		return reflect.Value{}, fmt.Errorf("wrong number of arguments for %s: want at least %d got %d", name, required, len(args))
+	}
+
+	converted := make([]reflect.Value, 0, fixed+len(args))
+	ai := 0
+	for i := 0; i < fixed; i++ {
+		if injected[i] {
+			converted = append(converted, envArg(e))
+			continue
 		}
-		cv, err := convertTo(target, a)
+		cv, err := convertTo(ft.In(i), args[ai])
 		if err != nil {
 			return reflect.Value{}, fmt.Errorf("error calling %s: %v", name, err)
 		}
-		converted[i] = cv
+		converted = append(converted, cv)
+		ai++
+	}
+	if variadic {
+		elem := ft.In(fixed).Elem()
+		for ; ai < len(args); ai++ {
+			cv, err := convertTo(elem, args[ai])
+			if err != nil {
+				return reflect.Value{}, fmt.Errorf("error calling %s: %v", name, err)
+			}
+			converted = append(converted, cv)
+		}
 	}
 
 	var results []reflect.Value
@@ -82,6 +126,15 @@ func callFunction(e *execContext, name string, fn reflect.Value, args []reflect.
 }
 
 var reflectTypeError = reflect.TypeOf((*error)(nil)).Elem()
+
+// envArg returns the environment map to inject into a function parameter of
+// type Env. A nil context (e.g. the built-in call helper) yields an empty map.
+func envArg(e *execContext) reflect.Value {
+	if e == nil || e.env == nil {
+		return reflect.ValueOf(Env(nil))
+	}
+	return reflect.ValueOf(Env(e.env))
+}
 
 func rvOf(a any) reflect.Value {
 	if a == nil {
@@ -296,7 +349,7 @@ func builtinCall(v any, args ...any) (any, error) {
 	for i, a := range args {
 		rargs[i] = rvOf(a)
 	}
-	res, err := callFunction(nil, "call", fn, rargs)
+	res, err := callFunction(nil, "call", fn, rargs, false)
 	if err != nil {
 		return nil, err
 	}

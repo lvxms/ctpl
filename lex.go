@@ -8,7 +8,8 @@
 //		"Hello, {{ upper(name) }}! Sum = {{ add(1, mul(2, 3)) }}"))
 //	t.Execute(os.Stdout, map[string]any{"name": "world"})
 //
-// Actions are delimited by {{ and }} (whitespace trimming via {{- and -}} is
+// Actions are delimited by {{ and }} by default, configurable per template
+// group with Template.Delims (whitespace trimming via {{- and -}} is
 // supported, as are comments {{/* ... */}}). Inside an action ordinary
 // C-like/Go-like expressions can be used: literals, nested function calls
 // fn(a, b, ...), field chains .a.b, indexing a[i], method calls .m(args),
@@ -30,11 +31,6 @@ type Pos struct {
 }
 
 func (p Pos) String() string { return fmt.Sprintf("%d:%d", p.Line, p.Col) }
-
-const (
-	openDelim  = "{{"
-	closeDelim = "}}"
-)
 
 // ---------------------------------------------------------------------------
 // Main scanner: splits raw template text into text segments and actions.
@@ -71,12 +67,14 @@ func advancePos(line, col *int, s string) {
 }
 
 // lexMain splits text into segments and performs the whitespace trimming
-// requested by {{- and -}} markers. Comment segments are removed entirely.
-func lexMain(text string) ([]segment, error) {
+// requested by the trim markers ({{- and -}} for the default delimiters).
+// Comment segments are removed entirely. left/right are the active action
+// delimiters (e.g. "{{"/"}}" or "{"/"}").
+func lexMain(text string, left, right string) ([]segment, error) {
 	var raw []segment
 	i, n := 0, len(text)
 	for i < n {
-		rel := strings.Index(text[i:], openDelim)
+		rel := strings.Index(text[i:], left)
 		if rel < 0 {
 			raw = append(raw, segment{kind: segText, text: text[i:]})
 			break
@@ -85,9 +83,9 @@ func lexMain(text string) ([]segment, error) {
 			raw = append(raw, segment{kind: segText, text: text[i : i+rel]})
 			i += rel
 		}
-		// i points at "{{"
+		// i points at the opening delimiter.
 		seg := segment{}
-		j := i + len(openDelim)
+		j := i + len(left)
 		if j < n && text[j] == '-' {
 			seg.ltrim = true
 			j++
@@ -117,16 +115,16 @@ func lexMain(text string) ([]segment, error) {
 					k++
 				}
 			}
-			if k+1 >= n || text[k:k+2] != closeDelim {
+			if k+len(right) > n || text[k:k+len(right)] != right {
 				return nil, fmt.Errorf("unclosed comment")
 			}
-			i = k + 2
+			i = k + len(right)
 			raw = append(raw, seg)
 			continue
 		}
 		// Ordinary action.
 		seg.kind = segAction
-		ci, err := findActionEnd(text, j)
+		ci, err := findActionEnd(text, j, right)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +137,7 @@ func lexMain(text string) ([]segment, error) {
 		}
 		seg.text = trimmed
 		raw = append(raw, seg)
-		i = ci + len(closeDelim)
+		i = ci + len(right)
 	}
 
 	raw = applyTrims(raw)
@@ -158,10 +156,10 @@ func lexMain(text string) ([]segment, error) {
 	return out, nil
 }
 
-// findActionEnd returns the offset (into text) of the "}}" that closes the
-// action opened at off, honouring quoted strings so that `"}}"` inside a
-// string does not close the action.
-func findActionEnd(text string, off int) (int, error) {
+// findActionEnd returns the offset (into text) of the close delimiter (right)
+// that closes the action opened at off, honouring quoted strings so that a
+// delimiter sequence such as `}}` inside a string does not close the action.
+func findActionEnd(text string, off int, right string) (int, error) {
 	i, n := off, len(text)
 	for i < n {
 		c := text[i]
@@ -183,7 +181,7 @@ func findActionEnd(text string, off int) (int, error) {
 				return 0, fmt.Errorf("unterminated quoted string in action")
 			}
 			i++
-		case strings.HasPrefix(text[i:], closeDelim):
+		case strings.HasPrefix(text[i:], right):
 			return i, nil
 		default:
 			i++
