@@ -97,6 +97,26 @@ func (t *Template) Funcs(funcMap FuncMap) *Template {
 // string value written while executing contains each single quote replaced
 // by two single quotes (''), which is useful when embedding values into
 // SQL literals. When on is false, values are replaced verbatim.
+//
+// The escaping applies to data substitutions only: fields, variables, index
+// expressions, method calls such as {{ .Value.String() }}, and so on. The
+// value returned by any function call — built-in (printf, upper, toString,
+// replace ...), registered through Funcs, or the env pseudo-function — is
+// written verbatim, so a helper that assembles a ready-made SQL fragment
+// keeps its single quotes intact:
+//
+//	tm.Funcs(FuncMap{"in": func(v []string) string { return "'a','b'" }})
+//	// {{ in(.xs) }}        =>  'a','b'      (not ''a'',''b'')
+//	// {{ printf("'%s'", .xs) }} =>  'x'     (not ''x'')
+//
+// The rule depends on the shape of the printed expression, not on where the
+// value came from. Storing a function result in a variable first and printing
+// the variable therefore still escapes:
+//
+//	// {{ $x := in(.xs) }}{{ $x }}  =>  ''a'',''b''
+//
+// Use that form when a function result is data-derived and does need the
+// doubling.
 func (t *Template) SetEscapeQuote(on bool) *Template {
 	t.ownerOf().escapeQuote = on
 	return t

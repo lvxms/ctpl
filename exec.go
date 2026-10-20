@@ -104,7 +104,7 @@ func (e *execContext) runNode(n node, dot reflect.Value) error {
 		if err != nil {
 			return e.errf(n.x.epos(), "%v", err)
 		}
-		return e.writeValue(v)
+		return e.writeValue(v, !e.isFuncCall(n.x))
 	case nodeAssign:
 		v, err := e.eval(n.val, dot)
 		if err != nil {
@@ -614,7 +614,19 @@ func (e *execContext) evalBinary(x binaryExpr, dot reflect.Value) (reflect.Value
 // Writing values.
 // ---------------------------------------------------------------------------
 
-func (e *execContext) writeValue(v reflect.Value) error {
+// isFuncCall reports whether x is a function call expression, i.e. a call by
+// name resolved against the template function table: {{ name(args...) }}.
+// That covers built-ins, functions registered through Template.Funcs and the
+// env pseudo-function. Values they return are written verbatim and therefore
+// bypass the escapeQuote doubling; everything else (fields, variables, index
+// expressions, method calls such as {{ .M.String() }}, literals ...) stays
+// subject to it.
+func (e *execContext) isFuncCall(x expr) bool {
+	_, ok := x.(fnCallExpr)
+	return ok
+}
+
+func (e *execContext) writeValue(v reflect.Value, escape bool) error {
 	if !v.IsValid() {
 		_, err := io.WriteString(e.out, "<no value>")
 		return err
@@ -630,7 +642,9 @@ func (e *execContext) writeValue(v reflect.Value) error {
 	}
 	// When the quote switch is on, double every single quote found in the
 	// substituted string so the value stays valid inside a SQL literal.
-	if e.escapeQuote && v.Kind() == reflect.String {
+	// Results of user-registered functions are exempt: they are treated as
+	// caller-authored raw text (see Template.SetEscapeQuote).
+	if escape && e.escapeQuote && v.Kind() == reflect.String {
 		_, err := io.WriteString(e.out, strings.ReplaceAll(v.String(), "'", "''"))
 		return err
 	}

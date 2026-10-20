@@ -75,6 +75,127 @@ func TestEscapeQuoteSwitch(t *testing.T) {
 	}
 }
 
+// quotedVal carries a method that returns a string containing a quote, used to
+// check that method calls stay subject to the escapeQuote doubling.
+type quotedVal struct{}
+
+func (quotedVal) Quote() string { return "a'b" }
+
+func TestEscapeQuoteExemptsFuncResults(t *testing.T) {
+	data := struct{ Name string }{"It's"}
+
+	// raw returns a ready-made SQL fragment; its quotes must survive.
+	raw := func(s string) string { return "'" + s + "'" }
+
+	// 1. User function result is written verbatim.
+	tm := New("q").SetEscapeQuote(true).Funcs(FuncMap{"raw": raw})
+	if _, err := tm.Parse(`{{ raw(.Name) }}`); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "'It's'"; b.String() != want {
+		t.Errorf("user func => %q, want %q", b.String(), want)
+	}
+
+	// 2. Data substitution in the same template is still escaped.
+	b.Reset()
+	tm2 := New("q2").SetEscapeQuote(true).Funcs(FuncMap{"raw": raw})
+	if _, err := tm2.Parse(`{{ .Name }}|{{ raw(.Name) }}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tm2.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "It''s|'It's'"; b.String() != want {
+		t.Errorf("mixed => %q, want %q", b.String(), want)
+	}
+
+	// 3. Built-in functions are exempt too.
+	if got := runEscape(t, `{{ upper(.Name) }}`, data, true); got != "IT'S" {
+		t.Errorf("builtin upper => %q, want %q", got, "IT'S")
+	}
+	if got := runEscape(t, `{{ printf("'%s'", .Name) }}`, data, true); got != "'It's'" {
+		t.Errorf("builtin printf => %q, want %q", got, "'It's'")
+	}
+
+	// 4. The env pseudo-function is exempt as well.
+	tmEnv := New("qenv").SetEscapeQuote(true).SetEnv(map[string]any{"G": "'It's'"})
+	if _, err := tmEnv.Parse(`{{ env("G") }}`); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := tmEnv.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "'It's'"; b.String() != want {
+		t.Errorf("env => %q, want %q", b.String(), want)
+	}
+
+	// 5. A variable holding a function result is still escaped, because the
+	//    printed expression is a variable, not a call.
+	//    ('It's' with every quote doubled => ''It''s'')
+	tm3 := New("q3").SetEscapeQuote(true).Funcs(FuncMap{"raw": raw})
+	if _, err := tm3.Parse(`{{ $x := raw(.Name) }}{{ $x }}`); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := tm3.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "''It''s''"; b.String() != want {
+		t.Errorf("via variable => %q, want %q", b.String(), want)
+	}
+
+	// 6. Method calls on data are escaped (chains, not function calls).
+	tm4 := New("q4").SetEscapeQuote(true)
+	if _, err := tm4.Parse(`{{ .V.Quote() }}`); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := tm4.Execute(&b, struct{ V quotedVal }{quotedVal{}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "a''b"; b.String() != want {
+		t.Errorf("method call => %q, want %q", b.String(), want)
+	}
+
+	// 7. Case-insensitive lookup keeps the exemption working.
+	tm5 := New("q5").SetEscapeQuote(true).SetCaseInsensitiveFuncs(true).Funcs(FuncMap{"raw": raw})
+	if _, err := tm5.Parse(`{{ RAW(.Name) }}`); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	if err := tm5.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "'It's'"; b.String() != want {
+		t.Errorf("case-insensitive => %q, want %q", b.String(), want)
+	}
+
+	// 8. With the switch off nothing is escaped anyway.
+	if got := runEscape(t, `{{ raw(.Name) }}|{{ .Name }}`, data, false); got != "'It's'|It's" {
+		t.Errorf("switch off => %q, want %q", got, "'It's'|It's")
+	}
+}
+
+func runEscape(t *testing.T, src string, data any, escape bool) string {
+	t.Helper()
+	tm := New("t").SetEscapeQuote(escape).Funcs(FuncMap{"raw": func(s string) string {
+		return "'" + s + "'"
+	}})
+	if _, err := tm.Parse(src); err != nil {
+		t.Fatalf("parse %q: %v", src, err)
+	}
+	var b bytes.Buffer
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatalf("execute %q: %v", src, err)
+	}
+	return b.String()
+}
+
 func TestDelims(t *testing.T) {
 	exec := func(t *testing.T, tm *Template, data any) string {
 		t.Helper()
