@@ -196,6 +196,132 @@ func runEscape(t *testing.T, src string, data any, escape bool) string {
 	return b.String()
 }
 
+func TestOutputPrefixes(t *testing.T) {
+	data := struct {
+		Name string
+		Age  int
+		Num  string
+	}{Name: "It's", Age: 42, Num: " 42 "}
+
+	// --- '$' prefix, escapeQuote off: verbatim wrapping ---
+	if got := runPrefix(t, `${{ .Name }}`, data, false, nil); got != "'It's'" {
+		t.Errorf("$ off => %q, want %q", got, "'It's'")
+	}
+	if got := runPrefix(t, `$ {{ .Name }}`, data, false, nil); got != "'It's'" {
+		t.Errorf("$ with space => %q, want %q", got, "'It's'")
+	}
+	if got := runPrefix(t, `${{ 123 }}`, data, false, nil); got != "'123'" {
+		t.Errorf("$ non-string => %q, want %q", got, "'123'")
+	}
+	if got := runPrefix(t, `A ${{ .Name }} B`, data, false, nil); got != "A 'It's' B" {
+		t.Errorf("$ in text => %q, want %q", got, "A 'It's' B")
+	}
+	if got := runPrefix(t, `$${{ .Name }}`, data, false, nil); got != "$'It's'" {
+		t.Errorf("double $ => %q, want %q", got, "$'It's'")
+	}
+
+	// --- '$' prefix, escapeQuote on: safe doubling inside quotes ---
+	if got := runPrefix(t, `${{ .Name }}`, data, true, nil); got != "'It''s'" {
+		t.Errorf("$ on => %q, want %q", got, "'It''s'")
+	}
+	if got := runPrefix(t, `$ {{ upper(.Name) }}`, data, true, nil); got != "'IT''S'" {
+		t.Errorf("$ on with builtin => %q, want %q", got, "'IT''S'")
+	}
+	// No prefix keeps existing behaviour (data escaped, function exempt).
+	if got := runPrefix(t, `{{ .Name }}|{{ upper(.Name) }}`, data, true, nil); got != "It''s|IT'S" {
+		t.Errorf("no prefix => %q, want %q", got, "It''s|IT'S")
+	}
+	// Variables inside actions ($x) are unrelated to the '$' output prefix.
+	if got := runPrefix(t, `{{ $x := .Name }}${{ $x }}`, data, false, nil); got != "'It's'" {
+		t.Errorf("$ prefix with var => %q, want %q", got, "'It's'")
+	}
+
+	// --- '#' prefix: numeric forms accepted ---
+	valid := []struct {
+		src  string
+		data any
+		want string
+	}{
+		{`#{{ .Age }}`, data, "42"},
+		{`# {{ .Age }}`, data, "42"},
+		{`#{{ .Num }}`, data, " 42 "},
+		{`#{{ "42" }}`, data, "42"},
+		{`#{{ "-3" }}`, data, "-3"},
+		{`#{{ "+3" }}`, data, "+3"},
+		{`#{{ "3.14" }}`, data, "3.14"},
+		{`#{{ "1e5" }}`, data, "1e5"},
+		{`#{{ "+1.5E-3" }}`, data, "+1.5E-3"},
+		{`#{{ ".5" }}`, data, ".5"},
+		{`#{{ "3." }}`, data, "3."},
+		{`#{{ 3.14 }}`, data, "3.14"},
+	}
+	for _, c := range valid {
+		if got := runPrefix(t, c.src, c.data, true, nil); got != c.want {
+			t.Errorf("valid %q => %q, want %q", c.src, got, c.want)
+		}
+	}
+
+	// --- '#' prefix: non-numeric rejected ---
+	invalid := []struct {
+		src  string
+		data any
+	}{
+		{`#{{ .Name }}`, data},
+		{`#{{ "abc" }}`, data},
+		{`#{{ "" }}`, data},
+		{`#{{ "NaN" }}`, data},
+		{`#{{ "Inf" }}`, data},
+		{`#{{ "0x10" }}`, data},
+		{`#{{ "12a" }}`, data},
+		{`#{{ .Missing }}`, struct{}{}},
+	}
+	for _, c := range invalid {
+		tm := New("t").SetEscapeQuote(true)
+		if _, err := tm.Parse(c.src); err != nil {
+			t.Fatalf("parse %q: %v", c.src, err)
+		}
+		if err := tm.Execute(&bytes.Buffer{}, c.data); err == nil {
+			t.Errorf("expected error for non-numeric %q", c.src)
+		}
+	}
+
+	// --- works with single-brace delimiters too ---
+	tm := New("sb").Delims("{", "}").SetEscapeQuote(true)
+	if _, err := tm.Parse(`$ { .Name }|# { .Age }`); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatal(err)
+	}
+	if want := "'It''s'|42"; b.String() != want {
+		t.Errorf("single-brace prefix => %q, want %q", b.String(), want)
+	}
+
+	// --- prefix on keywords / assignments is a parse error ---
+	for _, src := range []string{`$ {{ if true }}x{{ end }}`, `# {{ $x := 1 }}`, `$ {{/* c */}}`} {
+		if _, err := New("t").Parse(src); err == nil {
+			t.Errorf("expected parse error for prefix on %q", src)
+		}
+	}
+}
+
+func runPrefix(t *testing.T, src string, data any, escape bool, funcs FuncMap) string {
+	t.Helper()
+	tm := New("t").SetEscapeQuote(escape)
+	if funcs != nil {
+		tm.Funcs(funcs)
+	}
+	if _, err := tm.Parse(src); err != nil {
+		t.Fatalf("parse %q: %v", src, err)
+	}
+	var b bytes.Buffer
+	if err := tm.Execute(&b, data); err != nil {
+		t.Fatalf("execute %q: %v", src, err)
+	}
+	return b.String()
+}
+
 func TestDelims(t *testing.T) {
 	exec := func(t *testing.T, tm *Template, data any) string {
 		t.Helper()

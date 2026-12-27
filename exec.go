@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -104,7 +105,11 @@ func (e *execContext) runNode(n node, dot reflect.Value) error {
 		if err != nil {
 			return e.errf(n.x.epos(), "%v", err)
 		}
-		return e.writeValue(v, !e.isFuncCall(n.x))
+		// '$' explicitly asks for a safely quoted SQL string literal, so with
+		// escapeQuote on it always doubles inner quotes (even for function
+		// calls). Otherwise function call results keep their exemption.
+		escape := e.escapeQuote && (n.prefix == '$' || !e.isFuncCall(n.x))
+		return e.writeValue(v, escape, n.prefix, n.x.epos())
 	case nodeAssign:
 		v, err := e.eval(n.val, dot)
 		if err != nil {
@@ -626,28 +631,60 @@ func (e *execContext) isFuncCall(x expr) bool {
 	return ok
 }
 
-func (e *execContext) writeValue(v reflect.Value, escape bool) error {
+// numericStringRe matches decimal numerals: optional sign, integer and/or
+// fractional part, and an optional exponent. Surrounding whitespace is allowed
+// and trimmed before matching.
+var numericStringRe = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$`)
+
+func isNumericString(s string) bool {
+	return numericStringRe.MatchString(strings.TrimSpace(s))
+}
+
+// renderValue renders v to the string that would be written to the output.
+func renderValue(v reflect.Value) string {
 	if !v.IsValid() {
-		_, err := io.WriteString(e.out, "<no value>")
-		return err
+		return "<no value>"
 	}
 	if v.Kind() == reflect.Interface && v.IsNil() {
-		_, err := io.WriteString(e.out, "<no value>")
-		return err
+		return "<no value>"
 	}
 	v = unwrapInterface(v)
 	if !v.IsValid() {
-		_, err := io.WriteString(e.out, "<no value>")
+		return "<no value>"
+	}
+	return fmt.Sprint(valueToAny(v))
+}
+
+// writeValue emits the result of an output action. prefix is the optional '$'
+// or '#' marker found immediately before the opening delimiter:
+//   - '$' wraps the rendered value in single quotes; when escape is true the
+//     inner single quotes are doubled first (safe SQL string literal).
+//   - '#' requires the rendered value to be a numeric string, otherwise an
+//     error is reported; it is written unquoted.
+//   - no prefix keeps the original behaviour.
+func (e *execContext) writeValue(v reflect.Value, escape bool, prefix byte, pos Pos) error {
+	s := renderValue(v)
+	switch prefix {
+	case '$':
+		if escape {
+			s = strings.ReplaceAll(s, "'", "''")
+		}
+		_, err := io.WriteString(e.out, "'"+s+"'")
+		return err
+	case '#':
+		if !isNumericString(s) {
+			return e.errf(pos, "# prefix requires a numeric value, got %q", s)
+		}
+		_, err := io.WriteString(e.out, s)
+		return err
+	default:
+		// When the quote switch is on, double every single quote found in the
+		// substituted string so the value stays valid inside a SQL literal.
+		// Function call results are exempt (see isFuncCall).
+		if escape {
+			s = strings.ReplaceAll(s, "'", "''")
+		}
+		_, err := io.WriteString(e.out, s)
 		return err
 	}
-	// When the quote switch is on, double every single quote found in the
-	// substituted string so the value stays valid inside a SQL literal.
-	// Results of user-registered functions are exempt: they are treated as
-	// caller-authored raw text (see Template.SetEscapeQuote).
-	if escape && e.escapeQuote && v.Kind() == reflect.String {
-		_, err := io.WriteString(e.out, strings.ReplaceAll(v.String(), "'", "''"))
-		return err
-	}
-	_, err := fmt.Fprint(e.out, valueToAny(v))
-	return err
 }

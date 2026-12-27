@@ -13,10 +13,12 @@ type textNode struct {
 
 func (n textNode) npos() Pos { return n.pos }
 
-// outputNode prints the result of an expression.
+// outputNode prints the result of an expression. prefix is the optional '$'
+// or '#' marker that appeared immediately before the opening delimiter.
 type outputNode struct {
-	pos Pos
-	x   expr
+	pos    Pos
+	x      expr
+	prefix byte
 }
 
 func (n outputNode) npos() Pos { return n.pos }

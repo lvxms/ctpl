@@ -76,6 +76,10 @@ func (p *parser) parseBlock(stops map[string]bool) ([]node, string, error) {
 		}
 		t0 := toks[0]
 		if t0.kind == tkKeyword {
+			if s.prefix != 0 {
+				return nil, "", p.errorf(s.line, s.col,
+					"prefix %q is only allowed on output actions, not on %q", string(s.prefix), t0.text)
+			}
 			if stops != nil && stops[t0.text] {
 				return list, t0.text, nil
 			}
@@ -94,6 +98,13 @@ func (p *parser) parseBlock(stops map[string]bool) ([]node, string, error) {
 		n, err := p.parseStatement(toks)
 		if err != nil {
 			return nil, "", err
+		}
+		if out, ok := n.(outputNode); ok {
+			out.prefix = s.prefix
+			n = out
+		} else if s.prefix != 0 {
+			return nil, "", p.errorf(s.line, s.col,
+				"prefix %q is only allowed on output actions", string(s.prefix))
 		}
 		list = append(list, n)
 	}

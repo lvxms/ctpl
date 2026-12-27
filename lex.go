@@ -45,12 +45,13 @@ const (
 )
 
 type segment struct {
-	kind  segKind
-	text  string // literal text for segText; action body otherwise
-	ltrim bool   // {{-
-	rtrim bool   // -}}
-	line  int
-	col   int
+	kind   segKind
+	text   string // literal text for segText; action body otherwise
+	ltrim  bool   // {{-
+	rtrim  bool   // -}}
+	prefix byte   // '$' or '#' immediately before the opening delimiter (optional spaces in between)
+	line   int
+	col    int
 }
 
 func isSpaceByte(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
@@ -83,8 +84,24 @@ func lexMain(text string, left, right string) ([]segment, error) {
 			raw = append(raw, segment{kind: segText, text: text[i : i+rel]})
 			i += rel
 		}
-		// i points at the opening delimiter.
+		// i points at the opening delimiter. Check for an optional '$' or '#'
+		// prefix immediately before it (whitespace between the marker and the
+		// delimiter is allowed). The marker and that whitespace are consumed,
+		// so they are not emitted as literal text.
 		seg := segment{}
+		p := i
+		for p > 0 && isSpaceByte(text[p-1]) {
+			p--
+		}
+		if p > 0 && (text[p-1] == '$' || text[p-1] == '#') {
+			seg.prefix = text[p-1]
+			if last := len(raw) - 1; last >= 0 && raw[last].kind == segText {
+				cut := len(raw[last].text) - (i - (p - 1))
+				if cut >= 0 {
+					raw[last].text = raw[last].text[:cut]
+				}
+			}
+		}
 		j := i + len(left)
 		if j < n && text[j] == '-' {
 			seg.ltrim = true
@@ -98,6 +115,9 @@ func lexMain(text string, left, right string) ([]segment, error) {
 		}
 		if k+1 < n && text[k] == '/' && text[k+1] == '*' {
 			// Comment action.
+			if seg.prefix != 0 {
+				return nil, fmt.Errorf("prefix %q is only allowed on output actions", string(seg.prefix))
+			}
 			seg.kind = segComment
 			relEnd := strings.Index(text[k+2:], "*/")
 			if relEnd < 0 {

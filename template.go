@@ -117,6 +117,17 @@ func (t *Template) Funcs(funcMap FuncMap) *Template {
 //
 // Use that form when a function result is data-derived and does need the
 // doubling.
+//
+// Output actions can also carry a prefix immediately before the opening
+// delimiter (whitespace in between is allowed):
+//
+//	${{ .Name }}   // wraps the value in single quotes, doubling inner quotes
+//	               // when escapeQuote is on (safe SQL string literal)
+//	#{{ .Amount }} // requires a numeric value, otherwise returns an error
+//
+// With the default delimiters these are ${{ .Name }} and #{{ .Amount }}; with
+// Delims("{", "}") they are $ { .Name } and # { .Amount }. Prefixes are only
+// valid on output actions, not on keywords, assignments or comments.
 func (t *Template) SetEscapeQuote(on bool) *Template {
 	t.ownerOf().escapeQuote = on
 	return t
